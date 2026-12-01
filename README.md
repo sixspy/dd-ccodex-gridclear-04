@@ -16,6 +16,15 @@
 | 阻塞锁→偏差考核 | 缺阻塞锁整笔拒写考核 | 影子考核草案 |
 | 闸门→出清演算 | 未关闸禁跑正式出清 | 试算出清不落正式封存链 |
 
+## gridclear-04 试算快照禁升正封存链（选定甲路径）
+
+- **本枪口径**：试算跑次触封存/升正写口时整笔拒写并同事务回滚，正式封存链零增。不启用乙路径影子试算簿转正，禁两路混用。
+- **分账**：`clearing_snapshots.ledger_kind` 区分 `formal_chain`（正式封存链）与 `trial_book`（试算簿）。封存资格三合一：`run_mode='formal'` + `ledger_kind='formal_chain'` + `snapshot_status='pending_seal'`，试算簿永不入选。
+- **并发**：`升正` 以 `row_locks` 占位键「试算升正互斥」串行化。争用败方只落 `试算锁争用痕` 审计，不写正式封存位；结束后释放占位键。
+- **互斥勾选**：出清看板以「试算模式 / 封存链模式」两个互斥 checkbox 切换，禁滑杆改态；看板分栏展示试算簿与正式封存链，试算快照不冒充可封存绿态。
+- **红测**：`tests/gc_f04_trial_seal.py`、`tests/gc_f04_mirage_trial.py`、`tests/gc_f04_race_trial.py`（P6 压迫 120 > 110）。
+- **并发脚本**：`python scripts/race_gc_f04_trial_promote.py`（留空默认临时库，不动现网数据）。
+
 ## 账号
 
 | 用户名 | 密码 | 角色 |

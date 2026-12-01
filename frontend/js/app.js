@@ -109,22 +109,38 @@ createApp({
       quantity_mwh: 40,
     });
     const imbForm = ref({ period_id: 0, assessed_mwh: 5, penalty_yuan: 1200 });
+    // 试算与封存链互斥勾选：禁滑杆改态
+    const runMode = ref("trial");
 
     const canDispatch = computed(() => role.value === "dispatcher");
     const canTrade = computed(() => role.value === "trader" || role.value === "dispatcher");
 
+    const latestSnap = computed(() =>
+      board.value ? board.value.latest_snapshot : null
+    );
+    const trialSnap = computed(() =>
+      board.value ? board.value.trial_snapshot : null
+    );
+
     const boardKpis = computed(() => {
       if (!board.value) return [];
       const snap = board.value.latest_snapshot;
+      const trial = board.value.trial_snapshot;
       return [
         { label: "申报闸", value: board.value.gate_state === "closed" ? "已关闸" : "开放" },
-        { label: "边际电价", value: snap ? snap.marginal_price : "—" },
-        { label: "出清量 MWh", value: snap ? snap.total_cleared_mwh : "—" },
-        { label: "快照状态", value: snap ? snap.snapshot_status : "无" },
+        { label: "封存链边际电价", value: snap ? snap.marginal_price : "—" },
+        { label: "封存链出清量", value: snap ? snap.total_cleared_mwh : "—" },
+        { label: "封存链快照", value: snap ? snap.snapshot_status : "无" },
+        { label: "试算簿", value: trial ? "有试算（不封存）" : "无" },
         { label: "正式结算", value: board.value.formal_settlement_mwh + " MWh" },
         { label: "阻塞锁", value: board.value.congestion_locked ? "已锁定" : "未锁定" },
       ];
     });
+
+    function setRunMode(mode, event) {
+      if (event && event.target && !event.target.checked) return; // 勾选互斥，禁取消成空态
+      runMode.value = mode === "formal" ? "formal" : "trial";
+    }
 
     const meritPolyline = computed(() => {
       if (!bids.value.length) return "";
@@ -290,11 +306,15 @@ createApp({
     async function doSealLatest() {
       try {
         const snaps = (await api.snapshots()).items.filter(
-          (s) => s.period_id === selectedPeriod.value && s.snapshot_status === "pending_seal"
+          (s) =>
+            s.period_id === selectedPeriod.value &&
+            s.ledger_kind === "formal_chain" &&
+            s.run_mode === "formal" &&
+            s.sealable
         );
-        if (!snaps.length) throw new Error("无可封存快照");
+        if (!snaps.length) throw new Error("正式封存链无可封存快照（试算簿不参与封存）");
         await api.sealSnapshot(snaps[0].id);
-        flashOk("出清快照已封存");
+        flashOk("出清快照已封存进正式封存链");
         await refreshAll();
       } catch (e) {
         flashErr(e);
@@ -389,6 +409,10 @@ createApp({
       selectedPeriod,
       board,
       boardKpis,
+      latestSnap,
+      trialSnap,
+      runMode,
+      setRunMode,
       meritPolyline,
       clearingRuns,
       bids,

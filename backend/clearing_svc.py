@@ -99,14 +99,16 @@ def run_clearing(body: RunClearingIn, authorization: AuthHeader):
         run_id = cur.lastrowid
 
         snapshot_status = "trial" if body.run_mode == "trial" else "pending_seal"
+        ledger_kind = "trial_book" if body.run_mode == "trial" else "formal_chain"
         snap_cur = conn.execute(
-            """INSERT INTO clearing_snapshots(run_id,period_id,snapshot_status,marginal_price,
-               total_cleared_mwh,detail_json,created_at)
-               VALUES (?,?,?,?,?,?,?)""",
+            """INSERT INTO clearing_snapshots(run_id,period_id,snapshot_status,ledger_kind,
+               marginal_price,total_cleared_mwh,detail_json,created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
             (
                 run_id,
                 body.period_id,
                 snapshot_status,
+                ledger_kind,
                 outcome.marginal_price,
                 outcome.total_cleared_mwh,
                 json.dumps(payload, ensure_ascii=False),

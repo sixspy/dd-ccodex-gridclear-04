@@ -1,4 +1,8 @@
-"""结算流水：正式须已封存快照；支持草案与升正。"""
+"""结算流水：正式须已封存快照；支持草案与升正。
+
+gridclear-04 甲路径：升正写口与试算共用「试算升正互斥」占位键。争用败方
+只记试算锁争用痕，正式封存位禁写；试算封存快照不得充当升正依据。
+"""
 from __future__ import annotations
 
 import json
@@ -7,9 +11,18 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from auth import AuthHeader, require_dispatcher
-from db import connect, now_iso, sealed_snapshot_for_period, write_audit
+from db import (
+    acquire_row_lock,
+    connect,
+    now_iso,
+    release_row_lock,
+    sealed_snapshot_for_period,
+    write_audit,
+)
 
 router = APIRouter(tags=["settlements"])
+
+TRIAL_PROMOTE_LOCK = "试算升正互斥"
 
 
 class FormalPostIn(BaseModel):
@@ -81,32 +94,53 @@ def draft_settlement(body: DraftIn, authorization: AuthHeader):
 def promote_drafts(body: PromoteIn, authorization: AuthHeader):
     user = require_dispatcher(authorization)
     with connect() as conn:
-        sealed = sealed_snapshot_for_period(conn, body.period_id)
-        if not sealed:
-            raise HTTPException(409, "无已封存出清快照，不可升正")
-        drafts = conn.execute(
-            """SELECT id, unit_code, energy_mwh, price_yuan_mwh, amount_yuan
-               FROM settlement_entries WHERE period_id=? AND entry_kind='draft'""",
-            (body.period_id,),
-        ).fetchall()
-        if not drafts:
-            raise HTTPException(404, "无可升正草案")
-        promoted = 0
-        for d in drafts:
-            conn.execute(
-                """UPDATE settlement_entries SET entry_kind='formal', snapshot_id=?, created_by=?
-                   WHERE id=?""",
-                (sealed["id"], user, d["id"]),
+        if not acquire_row_lock(conn, TRIAL_PROMOTE_LOCK, user):
+            # 败方只记试算锁争用痕，正式封存位禁写（未触碰 settlement_entries）
+            write_audit(
+                conn,
+                user,
+                "试算锁争用痕",
+                f"period:{body.period_id}",
+                {"lock": TRIAL_PROMOTE_LOCK},
             )
-            promoted += 1
-        write_audit(
-            conn,
-            user,
-            "草案升正",
-            f"period:{body.period_id}",
-            {"count": promoted, "snapshot_id": sealed["id"]},
-        )
+            conn.commit()
+            raise HTTPException(409, "试算升正互斥被占用，本次拒写")
+        # 先发布持锁，保证对并发写口可见
         conn.commit()
+
+        try:
+            sealed = sealed_snapshot_for_period(conn, body.period_id)
+            if not sealed:
+                raise HTTPException(409, "无正式封存快照，不可升正")
+            drafts = conn.execute(
+                """SELECT id, unit_code, energy_mwh, price_yuan_mwh, amount_yuan
+                   FROM settlement_entries WHERE period_id=? AND entry_kind='draft'""",
+                (body.period_id,),
+            ).fetchall()
+            if not drafts:
+                raise HTTPException(404, "无可升正草案")
+            promoted = 0
+            for d in drafts:
+                conn.execute(
+                    """UPDATE settlement_entries SET entry_kind='formal', snapshot_id=?, created_by=?
+                       WHERE id=?""",
+                    (sealed["id"], user, d["id"]),
+                )
+                promoted += 1
+            write_audit(
+                conn,
+                user,
+                "草案升正",
+                f"period:{body.period_id}",
+                {"count": promoted, "snapshot_id": sealed["id"]},
+            )
+            release_row_lock(conn, TRIAL_PROMOTE_LOCK, user)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            release_row_lock(conn, TRIAL_PROMOTE_LOCK, user)
+            conn.commit()
+            raise
     return {"promoted": promoted, "snapshot_id": sealed["id"]}
 
 

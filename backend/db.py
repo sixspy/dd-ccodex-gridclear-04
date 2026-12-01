@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS clearing_snapshots(
   run_id INTEGER NOT NULL,
   period_id INTEGER NOT NULL,
   snapshot_status TEXT NOT NULL,
+  ledger_kind TEXT NOT NULL DEFAULT 'formal_chain',
   sealed_at TEXT,
   sealed_by TEXT,
   marginal_price REAL NOT NULL,
@@ -385,9 +386,25 @@ def seed_gate_rows(conn: sqlite3.Connection) -> None:
         )
 
 
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """老库补列：试算簿与封存链分账所需 ledger_kind。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(clearing_snapshots)")}
+    if "ledger_kind" not in cols:
+        conn.execute(
+            "ALTER TABLE clearing_snapshots ADD COLUMN ledger_kind TEXT NOT NULL DEFAULT 'formal_chain'"
+        )
+    conn.execute(
+        """UPDATE clearing_snapshots
+           SET ledger_kind='trial_book'
+           WHERE run_id IN (SELECT id FROM clearing_runs WHERE run_mode='trial')
+             AND ledger_kind!='trial_book'"""
+    )
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _ensure_columns(conn)
         seed_users(conn)
         seed_market(conn)
         seed_participants_and_units(conn)
@@ -426,9 +443,41 @@ def latest_snapshot_for_period(conn: sqlite3.Connection, period_id: int) -> sqli
 
 
 def sealed_snapshot_for_period(conn: sqlite3.Connection, period_id: int) -> sqlite3.Row | None:
+    """正式封存链的已封存快照：只认 formal 跑次，历史 trial 脏封存一律不认。"""
     return conn.execute(
-        """SELECT * FROM clearing_snapshots WHERE period_id=? AND snapshot_status='sealed'
-           ORDER BY id DESC LIMIT 1""",
+        """SELECT cs.*, cr.run_mode
+           FROM clearing_snapshots cs
+           JOIN clearing_runs cr ON cr.id=cs.run_id
+           WHERE cs.period_id=? AND cs.snapshot_status='sealed' AND cr.run_mode='formal'
+           ORDER BY cs.id DESC LIMIT 1""",
+        (period_id,),
+    ).fetchone()
+
+
+def latest_formal_snapshot_for_period(
+    conn: sqlite3.Connection, period_id: int
+) -> sqlite3.Row | None:
+    """正式封存链最近一条快照（pending_seal / sealed），含跑次模式。"""
+    return conn.execute(
+        """SELECT cs.*, cr.run_mode
+           FROM clearing_snapshots cs
+           JOIN clearing_runs cr ON cr.id=cs.run_id
+           WHERE cs.period_id=? AND cr.run_mode='formal'
+           ORDER BY cs.id DESC LIMIT 1""",
+        (period_id,),
+    ).fetchone()
+
+
+def latest_trial_snapshot_for_period(
+    conn: sqlite3.Connection, period_id: int
+) -> sqlite3.Row | None:
+    """试算簿最近一条快照，与正式封存链分账存放、分账查询。"""
+    return conn.execute(
+        """SELECT cs.*, cr.run_mode
+           FROM clearing_snapshots cs
+           JOIN clearing_runs cr ON cr.id=cs.run_id
+           WHERE cs.period_id=? AND cr.run_mode='trial'
+           ORDER BY cs.id DESC LIMIT 1""",
         (period_id,),
     ).fetchone()
 
@@ -445,3 +494,37 @@ def congestion_is_locked(conn: sqlite3.Connection, period_id: int) -> bool:
         "SELECT locked FROM congestion_locks WHERE period_id=?", (period_id,)
     ).fetchone()
     return bool(row and row["locked"] == 1)
+
+
+def acquire_row_lock(
+    conn: sqlite3.Connection, lock_key: str, holder: str, ttl_seconds: int = 300
+) -> bool:
+    """原子抢占占位键：过期键先清理，主键冲突即视为争用失败，不覆盖他人持锁。
+
+    调用方须在返回 True 后 `conn.commit()`，让持锁在后续业务事务前可见，
+    从而保证并发写口真正互斥。
+    """
+    from datetime import datetime, timedelta
+
+    cutoff = (datetime.now() - timedelta(seconds=ttl_seconds)).isoformat(timespec="seconds")
+    conn.execute(
+        "DELETE FROM row_locks WHERE lock_key=? AND acquired_at<?", (lock_key, cutoff)
+    )
+    try:
+        conn.execute(
+            """INSERT INTO row_locks(lock_key,holder,acquired_at,ttl_seconds)
+               VALUES (?,?,?,?)""",
+            (lock_key, holder, now_iso(), ttl_seconds),
+        )
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        return False
+    return True
+
+
+def release_row_lock(conn: sqlite3.Connection, lock_key: str, holder: str) -> bool:
+    """只允许持有人释放，返回是否确有删除；复用调用方事务。"""
+    cur = conn.execute(
+        "DELETE FROM row_locks WHERE lock_key=? AND holder=?", (lock_key, holder)
+    )
+    return cur.rowcount > 0

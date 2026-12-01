@@ -5,7 +5,13 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from auth import AuthHeader, require_trader_or_dispatcher, require_user
-from db import connect, now_iso, write_audit
+from db import (
+    connect,
+    latest_formal_snapshot_for_period,
+    latest_trial_snapshot_for_period,
+    now_iso,
+    write_audit,
+)
 
 router = APIRouter(tags=["market"])
 
@@ -130,11 +136,9 @@ def period_dashboard(period_id: int, authorization: AuthHeader):
         ).fetchone()
         if not per:
             raise HTTPException(404, "交割时段不存在")
-        snap = conn.execute(
-            """SELECT * FROM clearing_snapshots WHERE period_id=?
-               ORDER BY id DESC LIMIT 1""",
-            (period_id,),
-        ).fetchone()
+        # 试算簿与正式封存链分账：看板不得用试算快照冒充可封存绿态。
+        snap = latest_formal_snapshot_for_period(conn, period_id)
+        trial_snap = latest_trial_snapshot_for_period(conn, period_id)
         gate = conn.execute(
             "SELECT state FROM gate_states WHERE period_id=?", (period_id,)
         ).fetchone()
@@ -146,10 +150,23 @@ def period_dashboard(period_id: int, authorization: AuthHeader):
                WHERE period_id=? AND entry_kind='formal'""",
             (period_id,),
         ).fetchone()["s"]
+
+    def _present(row):
+        if not row:
+            return None
+        item = dict(row)
+        item["sealable"] = 1 if (
+            item.get("run_mode") == "formal"
+            and item.get("ledger_kind") == "formal_chain"
+            and item.get("snapshot_status") == "pending_seal"
+        ) else 0
+        return item
+
     return {
         "period": dict(per),
         "gate_state": gate["state"] if gate else "open",
         "congestion_locked": bool(lock and lock["locked"]),
-        "latest_snapshot": dict(snap) if snap else None,
+        "latest_snapshot": _present(snap),
+        "trial_snapshot": _present(trial_snap),
         "formal_settlement_mwh": formal_sum,
     }
